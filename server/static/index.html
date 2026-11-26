@@ -1,0 +1,141 @@
+<!doctype html>
+<!--
+  センサー値のグラフ画面
+  - /api/readings から時系列データを取得してグラフにする（5秒ごとに自動更新）
+  - 異常（|z| > しきい値）の点は赤い丸で表示
+  - /api/images から最新の撮影画像を表示
+  グラフには Chart.js（インターネット上の CDN から読み込み）を使っています。
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>センサーモニター</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  body { font-family: sans-serif; margin: 0 auto; padding: 16px; max-width: 1100px; color: #222; }
+  h1 { font-size: 1.4em; margin: 0 0 12px; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  button { padding: 6px 14px; border: 1px solid #888; background: #fff; border-radius: 4px; cursor: pointer; }
+  button.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .stats { margin-left: auto; color: #555; }
+  .chart-box { height: 400px; }
+  .photos { display: flex; gap: 8px; flex-wrap: wrap; }
+  .photos figure { margin: 0; text-align: center; font-size: 0.8em; color: #555; }
+  .photos img { height: 120px; border: 1px solid #ccc; }
+  .photos .latest img { height: 240px; }
+</style>
+</head>
+<body>
+<h1>センサーモニター</h1>
+
+<!-- 表示する期間の切り替えボタン（data-min = 分） -->
+<div class="bar" id="ranges">
+  <button data-min="10">10分</button>
+  <button data-min="60" class="active">1時間</button>
+  <button data-min="1440">24時間</button>
+  <button data-min="10080">7日</button>
+  <span class="stats" id="stats">読み込み中…</span>
+</div>
+
+<div class="chart-box"><canvas id="chart"></canvas></div>
+
+<h2>撮影画像</h2>
+<div class="photos" id="photos">まだ画像はありません</div>
+
+<script>
+// ---------- 設定 ----------
+const REFRESH_MS = 5000;   // 自動更新の間隔（ミリ秒）
+let minutes = 60;          // 今表示している期間（分）
+
+// UNIX 秒 → 「11/26 15:30:12」のような文字列
+function fmt(ts) {
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+// ---------- グラフの準備 ----------
+// x 軸は時刻（UNIX 秒）の数値、y 軸はセンサー値
+const chart = new Chart(document.getElementById("chart"), {
+  type: "line",
+  data: {
+    datasets: [
+      { label: "センサー値", data: [], borderColor: "#2563eb", borderWidth: 1.5, pointRadius: 0, tension: 0 },
+      { label: "異常", data: [], type: "scatter", backgroundColor: "#dc2626", pointRadius: 5 },
+    ],
+  },
+  options: {
+    animation: false,
+    maintainAspectRatio: false,
+    parsing: false,
+    scales: {
+      x: { type: "linear", ticks: { callback: (v) => fmt(v), maxTicksLimit: 8 } },
+      y: { title: { display: true, text: "値" } },
+    },
+    plugins: {
+      tooltip: {
+        callbacks: {
+          title: (items) => fmt(items[0].parsed.x),
+          afterLabel: (item) => {
+            const z = item.raw.z;
+            return z == null ? "z = -" : `z = ${z.toFixed(2)}`;
+          },
+        },
+      },
+    },
+  },
+});
+
+// ---------- データ取得してグラフ更新 ----------
+async function loadReadings() {
+  const res = await fetch(`/api/readings?minutes=${minutes}`);
+  const rows = await res.json();
+  chart.data.datasets[0].data = rows.map((r) => ({ x: r.ts, y: r.value, z: r.z }));
+  chart.data.datasets[1].data = rows.filter((r) => r.is_anomaly).map((r) => ({ x: r.ts, y: r.value, z: r.z }));
+  chart.update();
+
+  const last = rows[rows.length - 1];
+  const anomalies = chart.data.datasets[1].data.length;
+  document.getElementById("stats").textContent = last
+    ? `最新: ${last.value}（${fmt(last.ts)}） / データ数: ${rows.length} / 異常: ${anomalies}件`
+    : "この期間のデータはありません";
+}
+
+// ---------- 撮影画像の表示（一番新しいものを大きく） ----------
+async function loadPhotos() {
+  const res = await fetch("/api/images");
+  const names = await res.json();
+  if (names.length === 0) return;
+  // ファイル名 20261126_153012.jpg → 「2026/11/26 15:30:12」
+  const label = (n) => n.replace(/^(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d).*$/, "$1/$2/$3 $4:$5:$6");
+  document.getElementById("photos").innerHTML = names
+    .map((n, i) => `<figure class="${i === 0 ? "latest" : ""}">
+        <a href="/images/${n}" target="_blank"><img src="/images/${n}" alt=""></a>
+        <figcaption>${label(n)}</figcaption></figure>`)
+    .join("");
+}
+
+async function refresh() {
+  try {
+    await Promise.all([loadReadings(), loadPhotos()]);
+  } catch (e) {
+    document.getElementById("stats").textContent = "サーバに接続できません";
+  }
+}
+
+// 期間ボタンが押されたら切り替えて再読み込み
+document.querySelectorAll("#ranges button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#ranges button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    minutes = Number(btn.dataset.min);
+    refresh();
+  });
+});
+
+refresh();
+setInterval(refresh, REFRESH_MS);
+</script>
+</body>
+</html>
