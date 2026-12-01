@@ -1,22 +1,23 @@
 /*
  * ============================================================
- * ESP32 用プログラム
+ * Arduino Mega 2560 + ESP-WROOM-02 用プログラム
  *   1. INTERVAL_MS ごとにアナログセンサーの値を読み、MQTT で送信する
  *   2. サーバから撮影命令（MQTT）が来たら、C328R カメラで撮影し、
  *      JPEG を HTTP でサーバ（app.py の /upload）に送る
+ *      ※ Mega の RAM は 8KB しかないので、画像は全部ためずに
+ *        カメラから受け取りながら少しずつサーバに送る
  *
- * 必要なもの（Arduino IDE）:
- *   - ボードマネージャ: 「esp32 by Espressif Systems」
+ * 必要なもの:
+ *   - Arduino IDE のボード「Arduino Mega or Mega 2560」
  *   - ライブラリマネージャ: 「PubSubClient」（Nick O'Leary）
- *   ※ WiFi.h / HTTPClient.h は ESP32 に最初から入っています
+ *   - AT ファームウェアが入った ESP-WROOM-02（処理は Esp8266At.h）
  * ============================================================
  */
-#include <WiFi.h>
-#include <HTTPClient.h>
 #include <PubSubClient.h>
+#include "Esp8266At.h"
 
 /* ==================== ここを変更 ==================== */
-// WiFi
+// WiFi（ESP-WROOM-02 は 2.4GHz のみ対応）
 const char *WIFI_SSID     = "YOUR_WIFI_SSID";
 const char *WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 
@@ -27,14 +28,14 @@ const char *MQTT_USER     = "";   // ブローカにパスワードを設定し�
 const char *MQTT_PASSWORD = "";
 
 // 画像を送るサーバ（app.py が動いている PC の IP アドレスとポート）
-const char *UPLOAD_URL    = "http://192.168.0.10:5000/upload";
+const char *UPLOAD_HOST   = "192.168.0.10";
+const int   UPLOAD_PORT   = 5000;
 
-// ピン番号
-// ※ ESP32 では WiFi 使用中は ADC2（GPIO 0,2,4,12-15,25-27）が使えないので、
-//    センサーは ADC1 のピン（GPIO 32〜39）につなぐこと
-constexpr int SENSOR_PIN = 34;
-constexpr int CAMERA_RX  = 16;    // ESP32 の RX ← カメラの TX
-constexpr int CAMERA_TX  = 17;    // ESP32 の TX → カメラの RX
+// ピン番号とシリアルポート
+constexpr int SENSOR_PIN = A0;
+#define ESP_SERIAL Serial1          // RX1=19 ← ESP の TXD、TX1=18 → ESP の RXD
+#define CAM_SERIAL Serial2          // RX2=17 ← カメラの TX、TX2=16 → カメラの RX
+constexpr long ESP_BAUD = 115200;   // AT ファームウェアの通信速度
 
 // センサーを読む間隔（ミリ秒）
 constexpr unsigned long INTERVAL_MS = 1000;
@@ -45,17 +46,60 @@ const char *TOPIC_SENSOR = "sensor/value";
 const char *TOPIC_CAMERA = "camera/trigger";
 
 // カメラの設定（old/old.ino と同じ）
-constexpr long   CAMERA_BAUD  = 14400;
-constexpr int    PACKAGE_SIZE = 64;        // 1パッケージのバイト数
-constexpr size_t MAX_JPEG     = 100000;    // 受け付ける JPEG の最大サイズ（バイト）
+constexpr long     CAMERA_BAUD  = 14400;
+constexpr int      PACKAGE_SIZE = 64;                // 1パッケージのバイト数
+constexpr int      DATA_PER_PKG = PACKAGE_SIZE - 6;  // そのうち画像データのバイト数
+constexpr uint32_t MAX_JPEG     = 100000;            // 受け付ける JPEG の最大サイズ（バイト）
 
-WiFiClient   wifiClient;
-PubSubClient mqtt(wifiClient);
-HardwareSerial camSerial(2);               // カメラは ESP32 の UART2 を使う
+// サーバに 1 回で送るバイト数（パッケージ 10 個分）
+constexpr size_t UPLOAD_CHUNK = DATA_PER_PKG * 10;
+
+Esp8266At    esp(ESP_SERIAL);
+AtClient     mqttSocket(esp, 0);           // 接続 0 番: MQTT
+AtClient     httpSocket(esp, 1);           // 接続 1 番: 画像アップロード
+PubSubClient mqtt(mqttSocket);
 
 unsigned long lastSend = 0;                // 最後にセンサー値を送った時刻
 unsigned long lastMqttTry = 0;             // 最後に MQTT 接続を試した時刻
-volatile bool photoRequested = false;      // 撮影命令が来たら true
+unsigned long lastWifiOk = 0;              // 最後に WiFi がつながっていた時刻
+bool photoRequested = false;               // 撮影命令が来たら true
+
+/* ==================== WiFi ==================== */
+
+// ESP を使える状態にする。WiFi につながっていれば true
+bool ensureWifi() {
+  esp.pump();
+
+  if (esp.needsReset()) {
+    Serial.print(F("ESP 初期化中... "));
+    if (!esp.reset()) {
+      Serial.println(F("失敗（配線・電源・通信速度を確認）"));
+      delay(2000);
+      return false;
+    }
+    Serial.println(F("成功"));
+    lastWifiOk = millis() - 30000;  // すぐに WiFi 接続を始める
+  }
+
+  if (esp.wifiConnected()) {
+    lastWifiOk = millis();
+    return true;
+  }
+
+  // 切れた直後は ESP の自動再接続に任せ、30秒つながらなければ接続し直す
+  if (millis() - lastWifiOk < 30000) return false;
+  Serial.print(F("WiFi 接続中... "));
+  bool ok = esp.join(WIFI_SSID, WIFI_PASSWORD);
+  lastWifiOk = millis();
+  if (ok) {
+    Serial.println(F("成功"));
+    esp.printIp();
+  } else {
+    Serial.println(F("失敗"));
+    lastWifiOk -= 25000;  // 5秒後に再挑戦
+  }
+  return ok;
+}
 
 /* ==================== MQTT ==================== */
 
@@ -72,16 +116,17 @@ void connectMqtt() {
   if (mqtt.connected() || millis() - lastMqttTry < 5000) return;
   lastMqttTry = millis();
 
-  String clientId = "esp32-" + String((uint32_t)ESP.getEfuseMac(), HEX);
-  Serial.print("MQTT 接続中... ");
+  const char *clientId = "arduino-mega-sensor";
+  Serial.print(F("MQTT 接続中... "));
   bool ok = strlen(MQTT_USER) > 0
-              ? mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASSWORD)
-              : mqtt.connect(clientId.c_str());
+              ? mqtt.connect(clientId, MQTT_USER, MQTT_PASSWORD)
+              : mqtt.connect(clientId);
   if (ok) {
-    Serial.println("成功");
+    Serial.println(F("成功"));
     mqtt.subscribe(TOPIC_CAMERA);  // 撮影命令を受け取れるように購読
   } else {
-    Serial.printf("失敗 (state=%d)\n", mqtt.state());
+    Serial.print(F("失敗 state="));
+    Serial.println(mqtt.state());
   }
 }
 
@@ -94,7 +139,7 @@ void connectMqtt() {
 // カメラにコマンドを送る
 void camSend(uint8_t id, uint8_t p1, uint8_t p2, uint8_t p3, uint8_t p4) {
   uint8_t cmd[6] = {0xAA, id, p1, p2, p3, p4};
-  camSerial.write(cmd, 6);
+  CAM_SERIAL.write(cmd, 6);
 }
 
 // カメラから n バイト読む（timeoutMs 以内に揃わなければ false）
@@ -102,11 +147,12 @@ bool camRead(uint8_t *buf, size_t n, unsigned long timeoutMs) {
   size_t got = 0;
   unsigned long start = millis();
   while (got < n) {
-    if (camSerial.available()) {
-      buf[got++] = camSerial.read();
+    if (CAM_SERIAL.available()) {
+      buf[got++] = CAM_SERIAL.read();
     } else if (millis() - start > timeoutMs) {
       return false;
     }
+    esp.pump();  // 待っている間も ESP の受信を処理する
   }
   return true;
 }
@@ -120,7 +166,7 @@ bool camWaitAck(uint8_t id, unsigned long timeoutMs = 500) {
 
 // コマンドを送って ACK を待つ
 bool camCommand(uint8_t id, uint8_t p1, uint8_t p2, uint8_t p3, uint8_t p4) {
-  while (camSerial.available()) camSerial.read();  // 古い受信データを捨てる
+  while (CAM_SERIAL.available()) CAM_SERIAL.read();  // 古い受信データを捨てる
   camSend(id, p1, p2, p3, p4);
   return camWaitAck(id);
 }
@@ -128,7 +174,7 @@ bool camCommand(uint8_t id, uint8_t p1, uint8_t p2, uint8_t p3, uint8_t p4) {
 // カメラと同期する（最大 60 回 SYNC を送る）
 bool camSync() {
   for (int i = 0; i < 60; i++) {
-    while (camSerial.available()) camSerial.read();
+    while (CAM_SERIAL.available()) CAM_SERIAL.read();
     camSend(0x0D, 0, 0, 0, 0);                     // SYNC
     if (camWaitAck(0x0D, 50)) {
       uint8_t r[6];
@@ -142,98 +188,149 @@ bool camSync() {
   return false;
 }
 
-// 撮影して JPEG を受け取る。成功したら *outBuf に malloc したデータ、*outLen に長さが入る
-// （使い終わったら free(*outBuf) すること）
-bool capturePhoto(uint8_t **outBuf, size_t *outLen) {
-  if (!camSync())                            { Serial.println("Sync failed.");         return false; }
+// エラーを表示して 0 を返す
+uint32_t camFail(const __FlashStringHelper *message) {
+  Serial.println(message);
+  return 0;
+}
+
+// 撮影して、画像の受信を始められる状態にする。成功したら JPEG のサイズ、失敗したら 0
+uint32_t camStartPicture() {
+  if (!camSync())                              return camFail(F("Sync failed."));
   delay(500);  // 同期直後は画像が安定しないので少し待つ
   // INITIAL: JPEG(0x07), プレビュー 160x120(0x03), JPEG 640x480(0x07)
-  if (!camCommand(0x01, 0x00, 0x07, 0x03, 0x07)) { Serial.println("Initial failed.");      return false; }
+  if (!camCommand(0x01, 0x00, 0x07, 0x03, 0x07)) return camFail(F("Initial failed."));
   // SET PACKAGE SIZE: 64 バイト
-  if (!camCommand(0x06, 0x08, PACKAGE_SIZE & 0xFF, PACKAGE_SIZE >> 8, 0)) { Serial.println("Package size failed."); return false; }
+  if (!camCommand(0x06, 0x08, PACKAGE_SIZE & 0xFF, PACKAGE_SIZE >> 8, 0)) return camFail(F("Package size failed."));
   // SET LIGHT FREQUENCY: 50Hz（東日本）。西日本(60Hz)なら 0x01 に変更
-  if (!camCommand(0x13, 0x00, 0, 0, 0))      { Serial.println("Light frequency failed."); return false; }
+  if (!camCommand(0x13, 0x00, 0, 0, 0))        return camFail(F("Light frequency failed."));
   // SNAPSHOT: 圧縮画像(0x00), スキップフレーム 0
-  if (!camCommand(0x05, 0x00, 0, 0, 0))      { Serial.println("Snapshot failed.");     return false; }
+  if (!camCommand(0x05, 0x00, 0, 0, 0))        return camFail(F("Snapshot failed."));
   // GET PICTURE: スナップショット画像(0x01)
-  if (!camCommand(0x04, 0x01, 0, 0, 0))      { Serial.println("Get picture failed.");  return false; }
+  if (!camCommand(0x04, 0x01, 0, 0, 0))        return camFail(F("Get picture failed."));
 
   // DATA コマンド（AA 0A 01 長さ[3バイト]）で画像の全体サイズが届く
   uint8_t r[6];
-  if (!camRead(r, 6, 1000) || r[1] != 0x0A) { Serial.println("No data header.");      return false; }
-  size_t total = r[3] | (r[4] << 8) | ((uint32_t)r[5] << 16);
-  if (total == 0 || total > MAX_JPEG)       { Serial.printf("Bad size: %u\n", total); return false; }
+  if (!camRead(r, 6, 1000) || r[1] != 0x0A)    return camFail(F("No data header."));
+  uint32_t total = r[3] | ((uint32_t)r[4] << 8) | ((uint32_t)r[5] << 16);
+  if (total == 0 || total > MAX_JPEG)          return camFail(F("Bad size."));
+  return total;
+}
 
-  uint8_t *buf = (uint8_t *)malloc(total);
-  if (!buf)                                 { Serial.println("Out of memory.");       return false; }
-
-  // パッケージを 1 つずつ要求して受け取る
-  // 1パッケージ = ID(2) + データ長(2) + データ + 検査コード(2)
-  const size_t dataPerPkg = PACKAGE_SIZE - 6;
-  const uint16_t pkgCount = (total + dataPerPkg - 1) / dataPerPkg;
-  size_t received = 0;
+// パッケージを 1 つ要求して受け取る。画像データを dest に入れ、そのバイト数を返す（失敗は 0）
+// 1パッケージ = ID(2) + データ長(2) + データ + 検査コード(2)
+size_t camReadPackage(uint16_t id, uint8_t *dest, uint32_t remaining) {
   uint8_t pkg[PACKAGE_SIZE];
+  camSend(0x0E, 0x00, 0x00, id & 0xFF, id >> 8);  // 「パッケージ id をください」
+  if (!camRead(pkg, 4, 1000)) return camFail(F("Package timeout."));
+  size_t len = pkg[2] | (pkg[3] << 8);
+  if (len > DATA_PER_PKG || len > remaining || !camRead(pkg + 4, len + 2, 1000)) {
+    return camFail(F("Package error."));
+  }
+  memcpy(dest, pkg + 4, len);
+  return len;
+}
 
-  for (uint16_t id = 0; id < pkgCount; id++) {
-    camSend(0x0E, 0x00, 0x00, id & 0xFF, id >> 8);  // 「パッケージ id をください」
-    if (!camRead(pkg, 4, 1000)) { free(buf); Serial.println("Package timeout."); return false; }
-    size_t len = pkg[2] | (pkg[3] << 8);
-    if (len > dataPerPkg || received + len > total || !camRead(pkg + 4, len + 2, 1000)) {
-      free(buf); Serial.println("Package error."); return false;
-    }
-    memcpy(buf + received, pkg + 4, len);
+// カメラに画像の受信終了を伝える
+void camEndPicture() {
+  camSend(0x0E, 0x00, 0x00, 0xF0, 0xF0);
+}
+
+/* ==================== 撮影とアップロード ==================== */
+
+// カメラから画像を受け取りながらサーバに送る。全部送れたら true
+bool streamPicture(uint32_t total) {
+  static uint8_t chunk[UPLOAD_CHUNK];
+
+  // HTTP のヘッダを送る
+  int n = snprintf_P((char *)chunk, sizeof(chunk),
+                     PSTR("POST /upload HTTP/1.1\r\n"
+                          "Host: %s:%d\r\n"
+                          "Content-Type: image/jpeg\r\n"
+                          "Content-Length: %lu\r\n"
+                          "Connection: close\r\n\r\n"),
+                     UPLOAD_HOST, UPLOAD_PORT, (unsigned long)total);
+  if (httpSocket.write(chunk, n) != (size_t)n) return false;
+
+  // 本文（JPEG）を送る。chunk がいっぱいになるたびにサーバへ送る
+  uint32_t received = 0;
+  size_t filled = 0;
+  for (uint16_t id = 0; received < total; id++) {
+    size_t len = camReadPackage(id, chunk + filled, total - received);
+    if (len == 0) return false;
+    filled += len;
     received += len;
+
+    if (filled + DATA_PER_PKG > sizeof(chunk) || received == total) {
+      if (httpSocket.write(chunk, filled) != filled) return false;
+      filled = 0;
+    }
     mqtt.loop();  // 受信に時間がかかるので、途中で MQTT の接続を維持する
   }
-  camSend(0x0E, 0x00, 0x00, 0xF0, 0xF0);  // 「全部受け取った」と伝える
-
-  *outBuf = buf;
-  *outLen = received;
   return true;
 }
 
-// 撮影してサーバにアップロードする
-void takePhotoAndUpload() {
-  Serial.println("撮影開始");
-  uint8_t *jpeg = nullptr;
-  size_t len = 0;
-  if (!capturePhoto(&jpeg, &len)) return;  // 失敗したらサーバ側が「画像なし」でメールを送る
-  Serial.printf("撮影成功: %u bytes\n", len);
+// サーバの返事の 1 行目（例: "HTTP/1.1 200 OK"）から結果コードを読む。失敗は -1
+int readHttpStatus(unsigned long timeoutMs) {
+  char status[16];
+  uint8_t len = 0;
+  unsigned long start = millis();
+  while (millis() - start < timeoutMs) {
+    int c = httpSocket.read();
+    if (c >= 0) {
+      status[len++] = c;
+      if (len == 12) {           // "HTTP/1.1 200" の 12 文字
+        status[len] = '\0';
+        return atoi(status + 9);
+      }
+    } else if (!httpSocket.connected()) {
+      break;
+    }
+    mqtt.loop();
+  }
+  return -1;
+}
 
-  HTTPClient http;
-  http.begin(UPLOAD_URL);
-  http.addHeader("Content-Type", "image/jpeg");
-  http.setTimeout(10000);
-  int code = http.POST(jpeg, len);
-  Serial.printf("アップロード結果: %d\n", code);
-  http.end();
-  free(jpeg);
+// 撮影してサーバにアップロードする
+// 失敗したらサーバ側が「画像なし」でメールを送る
+void takePhotoAndUpload() {
+  Serial.println(F("撮影開始"));
+  uint32_t total = camStartPicture();
+  if (total == 0) return;
+  Serial.print(F("撮影成功 bytes="));
+  Serial.println(total);
+
+  if (!httpSocket.connect(UPLOAD_HOST, UPLOAD_PORT)) {
+    Serial.println(F("サーバに接続できません"));
+    camEndPicture();
+    return;
+  }
+
+  bool sent = streamPicture(total);
+  camEndPicture();
+  if (sent) {
+    Serial.print(F("アップロード結果: "));
+    Serial.println(readHttpStatus(10000));
+  } else {
+    Serial.println(F("アップロード失敗"));
+  }
+  httpSocket.stop();
 }
 
 /* ==================== setup / loop ==================== */
 
 void setup() {
   Serial.begin(115200);
-  camSerial.begin(CAMERA_BAUD, SERIAL_8N1, CAMERA_RX, CAMERA_TX);
-  analogReadResolution(12);  // 0〜4095 の値になる
-
-  // WiFi に接続（つながるまで待つ。切れたら自動で再接続される）
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("WiFi 接続中");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.print("\nWiFi 接続成功: ");
-  Serial.println(WiFi.localIP());
+  CAM_SERIAL.begin(CAMERA_BAUD);
+  esp.begin(ESP_BAUD);
 
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
+  mqtt.setKeepAlive(60);  // 画像の送信中に切断されないように長めにする
 }
 
 void loop() {
-  if (WiFi.status() != WL_CONNECTED) return;  // WiFi が切れている間は何もしない
+  if (!ensureWifi()) return;  // WiFi が切れている間は何もしない
 
   connectMqtt();
   mqtt.loop();  // MQTT の受信処理（これを呼ばないと撮影命令が届かない）
@@ -242,10 +339,10 @@ void loop() {
   unsigned long now = millis();
   if (now - lastSend >= INTERVAL_MS) {
     lastSend = now;
-    int value = analogRead(SENSOR_PIN);
+    int value = analogRead(SENSOR_PIN);  // 0〜1023
     char payload[32];
-    snprintf(payload, sizeof(payload), "{\"value\":%d}", value);
-    mqtt.publish(TOPIC_SENSOR, payload);
+    snprintf_P(payload, sizeof(payload), PSTR("{\"value\":%d}"), value);
+    if (mqtt.connected()) mqtt.publish(TOPIC_SENSOR, payload);
     Serial.println(payload);
   }
 

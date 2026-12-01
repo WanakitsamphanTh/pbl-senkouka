@@ -1,13 +1,13 @@
 # センサー異常検知システム（プロトタイプ）
 
-ESP32 でセンサー値を読み、MQTT でサーバに送ります。サーバは z-score で異常を判定し、
+Arduino Mega でセンサー値を読み、WiFi モジュール ESP-WROOM-02 経由の MQTT でサーバに送ります。サーバは z-score で異常を判定し、
 異常ならカメラで撮影して **写真付きメール** で通知します。ブラウザで時系列グラフも見られます。
 
 ```
-ESP32 ──MQTT sensor/value──▶ Mosquitto（ブローカ）──▶ サーバ app.py（z-score 判定・保存）
+Mega  ──MQTT sensor/value──▶ Mosquitto（ブローカ）──▶ サーバ app.py（z-score 判定・保存）
   ▲                                                        │ |z| > 3 なら
   └───────────── MQTT camera/trigger（撮影命令）───────────┘
-ESP32 ──HTTP POST /upload（JPEG）──▶ サーバ ──▶ 画像保存 ──▶ メール送信
+Mega  ──HTTP POST /upload（JPEG）──▶ サーバ ──▶ 画像保存 ──▶ メール送信
 ブラウザ ──http://<サーバIP>:5000──▶ グラフ画面
 ```
 
@@ -15,7 +15,8 @@ ESP32 ──HTTP POST /upload（JPEG）──▶ サーバ ──▶ 画像保�
 
 | パス | 内容 |
 |---|---|
-| `arduino/main.ino` | ESP32 のプログラム（センサー送信・カメラ撮影・画像アップロード） |
+| `arduino/main.ino` | Arduino Mega のプログラム（センサー送信・カメラ撮影・画像アップロード） |
+| `arduino/Esp8266At.h` | ESP-WROOM-02 を AT コマンドで使う処理（WiFi・TCP 通信） |
 | `server/app.py` | **サーバ本体（これを起動）**。Web 画面と MQTT 受信を同時に動かす |
 | `server/config.py` | **サーバの設定（ブローカの場所、メール、しきい値など）** |
 | `server/detection.py` | z-score による異常検知 |
@@ -24,7 +25,7 @@ ESP32 ──HTTP POST /upload（JPEG）──▶ サーバ ──▶ 画像保�
 | `server/db.py` | センサー値の保存（SQLite、`server/data.db`） |
 | `server/mqtt.py` | MQTT 接続の共通処理 |
 | `server/static/index.html` | グラフ画面 |
-| `server/fake_sensor.py` | ESP32 がなくてもテストできる偽センサー |
+| `server/fake_sensor.py` | マイコンがなくてもテストできる偽センサー |
 | `old/old.ino` | 以前の Arduino UNO 用カメラプログラム（参考用） |
 
 ## 動かし方
@@ -35,7 +36,7 @@ ESP32 ──HTTP POST /upload（JPEG）──▶ サーバ ──▶ 画像保�
 sudo apt install mosquitto
 ```
 
-Mosquitto 2 は初期設定だと **同じPCからしか接続できません**。ESP32 から接続するため、
+Mosquitto 2 は初期設定だと **同じPCからしか接続できません**。ESP-WROOM-02 から接続するため、
 `/etc/mosquitto/conf.d/local.conf` を作って次の2行を書き、再起動します。
 
 ```
@@ -60,7 +61,7 @@ python app.py
 `connected` と表示されれば MQTT に接続できています。
 ブラウザで **http://localhost:5000** を開くとグラフが見られます。
 
-### 3. ESP32 なしでテスト（任意）
+### 3. マイコンなしでテスト（任意）
 
 別のターミナルで:
 
@@ -71,27 +72,40 @@ python fake_sensor.py
 
 約 30 秒ごとにスパイク（異常値）が送られ、グラフに赤い点が出て、`test.jpg` が撮影画像として表示されます。
 
-### 4. ESP32 に書き込む
+### 4. Arduino Mega に書き込む
 
-1. Arduino IDE のボードマネージャで **esp32 by Espressif Systems** をインストール
-2. ライブラリマネージャで **PubSubClient** をインストール
-3. `arduino/main.ino` の「ここを変更」部分（WiFi、サーバの IP、ピン番号）を書き換える
-4. ボード「ESP32 Dev Module」を選んで書き込み、シリアルモニタ（115200bps）で動作を確認
+1. ライブラリマネージャで **PubSubClient** をインストール
+2. `arduino/main.ino` の「ここを変更」部分（WiFi、サーバの IP、ピン番号）を書き換える
+3. ボード「Arduino Mega or Mega 2560」を選んで書き込み、シリアルモニタ（115200bps）で動作を確認
+
+`main.ino` と `Esp8266At.h` は同じフォルダに置いてください。Arduino IDE で開くときに `main` フォルダへの移動を求められたら、`Esp8266At.h` も同じ `main` フォルダに入れます。
+
+ESP-WROOM-02 には Espressif 公式の **AT ファームウェア**（通信速度 115200bps）が必要です。通信速度が違う場合は `main.ino` の `ESP_BAUD` を合わせてください。
 
 ## 変更が必要な場所
 
 | 何を | どこで |
 |---|---|
-| WiFi の SSID / パスワード | `arduino/main.ino` の `WIFI_SSID`, `WIFI_PASSWORD` |
-| サーバの IP アドレス | `arduino/main.ino` の `MQTT_HOST`, `UPLOAD_URL` |
-| ピン番号 | `arduino/main.ino` の `SENSOR_PIN`, `CAMERA_RX`, `CAMERA_TX` |
+| WiFi の SSID / パスワード（2.4GHz のみ） | `arduino/main.ino` の `WIFI_SSID`, `WIFI_PASSWORD` |
+| サーバの IP アドレス | `arduino/main.ino` の `MQTT_HOST`, `UPLOAD_HOST` |
+| ピン番号・シリアルポート | `arduino/main.ino` の `SENSOR_PIN`, `ESP_SERIAL`, `CAM_SERIAL` |
 | メール設定 | `server/config.py` の `SMTP_～`, `MAIL_FROM`, `MAIL_TO` |
 | 異常のしきい値など | `server/config.py` の `WINDOW`, `THRESHOLD`, `COOLDOWN_SEC` |
 
-### 配線（ESP32）
+### 配線（Arduino Mega）
 
-- センサー → `SENSOR_PIN`（初期値 GPIO34）。**WiFi 使用中は ADC2 のピンが使えない**ので GPIO32〜39 を使うこと。ESP32 のピンは 3.3V までなので、5V のセンサーは分圧すること
-- カメラ TX → `CAMERA_RX`（初期値 GPIO16）、カメラ RX → `CAMERA_TX`（初期値 GPIO17）、GND 共通
+| Mega | 接続先 | 注意 |
+|---|---|---|
+| A0 | センサー出力 | 0〜5V |
+| 19 (RX1) | ESP の TXD | 直結でよい |
+| 18 (TX1) | ESP の RXD | **分圧して 3.3V にする**（例: 直列 1kΩ、GND 側 2kΩ） |
+| 17 (RX2) | カメラの TX | |
+| 16 (TX2) | カメラの RX | **分圧して 3.3V にする** |
+| GND | ESP・カメラ・電源の GND | すべて共通にする |
+
+- ESP-WROOM-02 の電源は **3.3V で 500mA 程度流せる電源（レギュレータ）** を使うこと。Mega の 3.3V ピンは 50mA までなので足りません
+- モジュール単体で使う場合は、EN・RST・IO0・IO2 を 10kΩ で 3.3V に、IO15 を 10kΩ で GND につなぐこと（変換基板では配線済みの場合があります）
+- カメラの電源電圧はカメラの仕様書で確認すること
 
 ### Gmail で通知する場合
 
